@@ -26,7 +26,6 @@ NGX_CONF="/etc/nginx/conf.d/$NAME.conf"
 ACME="/root/.acme.sh/acme.sh"
 LOCK="$ETC/.lock"
 INFO="$ETC/ipinfo.json"
-IPLOCK_FILE="$ETC/iplimit"
 ACCESS_LOG="/var/log/xray/access.log"
 STATS_SERVER="127.0.0.1:10085"
 TKPY="/usr/local/lib/$NAME/tk.py"
@@ -349,17 +348,14 @@ _reset_usage() { # proto user
 }
 
 # Baca pemakaian dari Xray stats API, blokir kuota habis, kunci IP berlebih
-iplock_on() { [ "$(cat "$IPLOCK_FILE" 2>/dev/null)" = on ]; }
-
 _enforce_limits() {
-  local sf rc lock=0
-  iplock_on && lock=1
+  local sf rc
   if [ -f "$ACCESS_LOG" ] && [ "$(stat -c %s "$ACCESS_LOG" 2>/dev/null || echo 0)" -gt 52428800 ]; then
     : > "$ACCESS_LOG"
   fi
   sf=$(mktemp)
   xray api statsquery --server="$STATS_SERVER" -pattern "user>>>" -reset > "$sf" 2>/dev/null || : > "$sf"
-  rc=$(python3 "$TKPY" enforce "$DB" "$sf" "$ACCESS_LOG" "$lock" 2>/dev/null)
+  rc=$(python3 "$TKPY" enforce "$DB" "$sf" "$ACCESS_LOG" 2>/dev/null)
   rm -f "$sf"
   [ "$rc" = 1 ] && rebuild
   return 0
@@ -400,7 +396,7 @@ show_account() { # proto user id exp
   d=$(cat "$DOMAIN_FILE" 2>/dev/null)
   local lip=0 lq=0 lu=0 ltxt qtxt
   read -r lip lq lu < <(jq -r --arg p "$proto" --arg u "$user" '.[] | select(.proto==$p and .user==$u) | [(.ip // 0), (.quota // 0), (.used // 0)] | @tsv' "$DB" 2>/dev/null)
-  if [ "${lip:-0}" -gt 0 ] 2>/dev/null; then ltxt="$lip IP"; iplock_on || ltxt="$ltxt (tanpa kunci otomatis)"; else ltxt="Unlimited"; fi
+  if [ "${lip:-0}" -gt 0 ] 2>/dev/null; then ltxt="$lip IP"; else ltxt="Unlimited"; fi
   if awk -v q="${lq:-0}" 'BEGIN{exit !(q>0)}'; then qtxt="$lq GB (terpakai $(hb "${lu:-0}"))"; else qtxt="Unlimited (terpakai $(hb "${lu:-0}"))"; fi
   case "$proto" in
     vless)
@@ -547,9 +543,8 @@ def traffic(stats_path):
     return tot
 
 
-def enforce(db_path, stats_path, log, lock=True):
-    """Tambah pemakaian, blokir kuota habis, kunci IP berlebih (jika lock=True).
-    lock=False membuka semua kunci IP yang masih terpasang. -> 1 jika config perlu dibangun ulang."""
+def enforce(db_path, stats_path, log):
+    """Tambah pemakaian, blokir kuota habis, kunci IP berlebih. -> 1 jika config perlu dibangun ulang."""
     db = load(db_path)
     if db is None:
         return 0
@@ -559,13 +554,13 @@ def enforce(db_path, stats_path, log, lock=True):
     on = online(log, skip_cf=True)
     for u in db:
         u['used'] = int(u.get('used') or 0) + use.get(key(u), 0)
-        if not lock or 0 < (u.get('locked_until') or 0) <= now:
+        if 0 < (u.get('locked_until') or 0) <= now:
             u['locked_until'] = 0
         q = float(u.get('quota') or 0)
         if q > 0 and u['used'] >= q * GB:
             u['qblocked'] = True
         lim = int(u.get('ip') or 0)
-        if lock and lim > 0 and not (u.get('locked_until') or 0) and len(on.get(key(u), ())) > lim:
+        if lim > 0 and not (u.get('locked_until') or 0) and len(on.get(key(u), ())) > lim:
             u['locked_until'] = now + LOCK_SECS
     save(db_path, db)
     return int([blocked(u) for u in db] != before)
@@ -574,7 +569,7 @@ def enforce(db_path, stats_path, log, lock=True):
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'enforce' and len(sys.argv) >= 5:
-        print(enforce(sys.argv[2], sys.argv[3], sys.argv[4], lock=(len(sys.argv) < 6 or sys.argv[5] != '0')))
+        print(enforce(sys.argv[2], sys.argv[3], sys.argv[4]))
     elif cmd == 'online' and len(sys.argv) >= 3:
         win = int(sys.argv[3]) if len(sys.argv) > 3 else WINDOW
         for e, ips in sorted(online(sys.argv[2], win).items()):
@@ -620,7 +615,6 @@ row()   { printf "${CYAN}│${NC} %-8s: ${3:-$WHITE}%s${NC}\n" "$1" "$2"; }
 svc()   { systemctl is-active --quiet "$1" && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
 statsapi() { xray api statsquery --server="$STATS_SERVER" -pattern "user>>>" >/dev/null 2>&1 && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
 logstate() { [ -f "$ACCESS_LOG" ] && echo "${GREEN}ADA${NC}" || echo "${RED}BELUM${NC}"; }
-iplock_label() { iplock_on && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
 iface() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
 brand_get() { local v; v=$(jq -r --arg k "$1" '.[$k] // empty' "$BRAND_FILE" 2>/dev/null); echo "${v:-$2}"; }
 
@@ -809,7 +803,6 @@ do_online() { # [proto]
     warn "Xray hanya melihat IP 127.0.0.1: IP asli klien tidak diteruskan, limit IP tidak akan bekerja."
   fi
   echo
-  iplock_on || echo " Kunci otomatis OFF: akun tidak dikunci walau melebihi limit IP (tanda 'melebihi' hanya info)."
   echo " Catatan: 'online' = ada koneksi baru dalam 3 menit terakhir."
   pause
 }
@@ -908,18 +901,6 @@ do_sysinfo() {
   bot; pause
 }
 
-do_iplock() {
-  if iplock_on; then
-    ( umask 077; echo off > "$IPLOCK_FILE" )
-    enforce_limits
-    ok "Kunci otomatis OFF. Akun yang sedang terkunci sudah dibuka."
-  else
-    ( umask 077; echo on > "$IPLOCK_FILE" )
-    ok "Kunci otomatis ON: akun yang melebihi limit IP dikunci 15 menit."
-  fi
-  sleep 2
-}
-
 do_ipinfo() { fetch_ipinfo && ok "Info IP/kota/ISP diperbarui." || warn "Gagal mengambil info IP."; sleep 2; }
 
 do_brand() {
@@ -949,13 +930,12 @@ features_menu() {
     line "[7] Update Info IP / Kota / ISP"
     line "[8] Ubah Brand / Owner / Telegram"
     line "[9] Check User Login (semua protokol)"
-    line "[10] Kunci akun otomatis (limit IP): $(iplock_label)"
     line "[x] Back"
     sep
     read -rp " Select Menu : " opt
     case "$opt" in
       1) do_bandwidth ;; 2) do_speedtest ;; 3) do_restart_all ;; 4) do_clearcache ;;
-      5) do_autoreboot ;; 6) do_sysinfo ;; 7) do_ipinfo ;; 8) do_brand ;; 9) do_online "" ;; 10) do_iplock ;;
+      5) do_autoreboot ;; 6) do_sysinfo ;; 7) do_ipinfo ;; 8) do_brand ;; 9) do_online "" ;;
       x|X|0) return ;;
     esac
   done
