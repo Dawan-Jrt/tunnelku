@@ -230,6 +230,15 @@ CONF
 }
 
 # ---------- sertifikat TLS (Let's Encrypt via acme.sh) ----------
+# Lepas domain lama dari daftar pembaruan acme.sh. Tanpa ini, saat sertifikat domain
+# lama diperbarui otomatis, hasilnya menimpa sertifikat domain baru di folder yang sama.
+drop_old_cert() { # lama baru
+  if [ -n "$1" ] && [ "$1" != "$2" ] && [ -x "$ACME" ]; then
+    "$ACME" --remove -d "$1" --ecc >/dev/null 2>&1
+  fi
+  return 0
+}
+
 issue_cert() {
   local d=$1 other rc
   if [ ! -x "$ACME" ]; then
@@ -851,7 +860,7 @@ proto_menu() { # proto
 
 # ---------- domain ----------
 change_domain_menu() {
-  local d
+  local d old
   header_sub "CHANGE DOMAIN"
   echo -e "${YELLOW}WARNING: Mengganti domain akan menerbitkan sertifikat SSL baru!${NC}"
   sep
@@ -860,7 +869,9 @@ change_domain_menu() {
   valid_domain "$d" || { warn "Format domain tidak valid."; pause; return; }
   check_dns "$d" || { read -rp " DNS belum cocok. Lanjut tetap? [y/N]: " y; [[ $y =~ ^[yY]$ ]] || return; }
   warn "Nginx berhenti sebentar saat sertifikat diminta."
+  old=$(cat "$DOMAIN_FILE" 2>/dev/null)
   if issue_cert "$d"; then
+    drop_old_cert "$old" "$d"
     echo "$d" > "$DOMAIN_FILE"
     write_nginx && ok "Domain diganti ke $d. Link lama perlu diambil ulang (Check Config User)."
   fi
@@ -1088,9 +1099,11 @@ systemctl enable --now vnstat >/dev/null 2>&1 || true
 fetch_ipinfo || true
 db_init
 write_base
+OLD_DOMAIN=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
 echo "$DOMAIN" > "$DOMAIN_FILE"
 
 issue_cert "$DOMAIN" || die "Sertifikat gagal. Perbaiki DNS lalu jalankan ulang installer."
+drop_old_cert "$OLD_DOMAIN" "$DOMAIN"
 write_nginx || die "Konfigurasi nginx gagal."
 rebuild || die "Konfigurasi Xray gagal."
 systemctl enable --now xray >/dev/null 2>&1
