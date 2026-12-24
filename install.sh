@@ -1382,6 +1382,8 @@ title() { local t=$1 pad; pad=$(( (55 - ${#t}) / 2 )); [ "$pad" -lt 1 ] && pad=1
           echo -e "${CYAN}│${NC}$(printf '%*s' "$pad" '')${YELLOW}${t}${NC}"; }
 row()   { printf "${CYAN}│${NC} %-8s: ${3:-$WHITE}%s${NC}\n" "$1" "$2"; }
 svc()   { systemctl is-active --quiet "$1" && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
+# SSH ON hanya jika sshd dan jembatan websocket sama-sama hidup
+sshstate() { { systemctl is-active --quiet ssh || systemctl is-active --quiet ssh.socket; } && systemctl is-active --quiet tunnelku-wsssh && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
 statsapi() { xray api statsquery --server="$STATS_SERVER" -pattern "user>>>" >/dev/null 2>&1 && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
 logstate() { [ -f "$ACCESS_LOG" ] && echo "${GREEN}ADA${NC}" || echo "${RED}BELUM${NC}"; }
 iplock_label() { iplock_on && echo "${GREEN}ON${NC}" || echo "${RED}OFF${NC}"; }
@@ -1415,7 +1417,7 @@ header_main() {
   printf "${CYAN}│${NC} ${PURPLE}%-8s${NC}: ${GREEN}RX:${NC} %s ${CYAN}|${NC} ${RED}TX:${NC} %s\n" MONTH "${rxm:--}" "${txm:--}"
   row SPEED "$mbit Mbit/s"
   mid
-  printf "${CYAN}│${NC} %-8s: XRAY: %b ${CYAN}|${NC} NGINX: %b ${CYAN}|${NC} CRON: %b\n" STATUS "$(svc xray)" "$(svc nginx)" "$(svc cron)"
+  printf "${CYAN}│${NC} %-8s: XRAY: %b ${CYAN}|${NC} NGINX: %b ${CYAN}|${NC} CRON: %b ${CYAN}|${NC} SSH: %b\n" STATUS "$(svc xray)" "$(svc nginx)" "$(svc cron)" "$(sshstate)"
   bot
   top; title "LIST ACCOUNTS"; mid
   printf "${CYAN}│${NC} %-14s: ${WHITE}%-4s${NC} ACCOUNT\n" VMESS "${nv:-0}" VLESS "${nl:-0}" TROJAN "${nt:-0}"
@@ -1816,11 +1818,11 @@ do_uninstall() {
 # ---------- menu utama ----------
 while true; do
   header_main
-  line "[1] VMESS ACCOUNT        [5] CHANGE DOMAIN VPS"
+  line "[1] SSH WEBSOCKET        [5] CHANGE DOMAIN VPS"
   line "[2] VLESS ACCOUNT        [6] FEATURES"
   line "[3] TROJAN ACCOUNT       [7] CHECK SERVICES"
   line "[4] TRIAL ACCOUNT        [8] BACKUP / RESTORE"
-  line "[9] UNINSTALL SCRIPT     [10] SSH WEBSOCKET"
+  line "[9] UNINSTALL SCRIPT     [10] VMESS ACCOUNT"
   line "[x] EXIT"
   sep
   top
@@ -1828,10 +1830,10 @@ while true; do
   bot
   read -rp " Select Menu : " opt
   case "$opt" in
-    1) proto_menu vmess ;; 2) proto_menu vless ;; 3) proto_menu trojan ;;
+    1) ssh_menu ;; 2) proto_menu vless ;; 3) proto_menu trojan ;;
     4) do_trial ;; 5) change_domain_menu ;; 6) features_menu ;;
     7) check_services ;; 8) backup_menu ;; 9) do_uninstall ;;
-    10) ssh_menu ;;
+    10) proto_menu vmess ;;
     x|X|0|q) clear; exit 0 ;;
   esac
 done
