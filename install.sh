@@ -160,6 +160,7 @@ location = /ssh-ws {
     proxy_set_header Upgrade websocket;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
     proxy_buffering off;
     proxy_read_timeout 86400s;
     proxy_send_timeout 86400s;
@@ -462,12 +463,14 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
 
 WINDOW = 180      # detik: jendela deteksi IP / "online"
 LOCK_SECS = 900   # lama akun dikunci jika melebihi limit IP
+GRACE = 150       # SSH: lama pelanggaran limit IP sebelum dikunci
 GB = 1073741824
 LINE = re.compile(
     r'^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)\S* from (?:(?:tcp|udp):)?(\S+) accepted .*?email: (\S+)')
@@ -595,8 +598,90 @@ def enforce(db_path, stats_path, log, lock=True):
     return int([blocked(u) for u in db] != before)
 
 
+def ssh_logins(since):
+    """[(waktu, port, user)] dari log sshd."""
+    try:
+        out = subprocess.run(
+            ['journalctl', '-q', '--no-pager', '-o', 'short-unix', '-t', 'sshd', '-t', 'sshd-session',
+             '--since', '@%d' % since], capture_output=True, text=True, errors='replace', timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    res = []
+    for line in out.splitlines():
+        m = re.match(r'^(\d+)\.\d+ .*?: Accepted \S+ for (\S+) from (?:127\.0\.0\.1|::1) port (\d+) ', line)
+        if m:
+            res.append((int(m.group(1)), int(m.group(3)), m.group(2)))
+    return res
+
+
+def read_dict(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ssh_account(db_path, state_path, acct_path, lock):
+    """Tambah pemakaian, tandai kuota habis, kunci akun yang melebihi limit IP."""
+    db = load(db_path)
+    if db is None:
+        return
+    state, acct = read_dict(state_path), read_dict(acct_path)
+    now = int(time.time())
+    new = [c for k, c in state.items() if k not in acct]
+    logins = ssh_logins(min(c['start'] for c in new) - 5) if new else []
+    users = {u['user']: u for u in db}
+    ips, keep = {}, {}
+    for k, c in state.items():
+        a = acct.get(k)
+        if a is None:
+            # port bisa dipakai ulang: cocokkan juga waktunya
+            hit = [x for x in logins if x[1] == c['port'] and c['start'] - 2 <= x[0] <= c['start'] + 150]
+            if not hit:
+                continue
+            a = {'user': min(hit)[2], 'counted': 0}
+        u = users.get(a['user'])
+        if u is None:
+            continue
+        u['used'] = int(u.get('used') or 0) + max(c['bytes'] - a['counted'], 0)
+        a['counted'] = c['bytes']
+        keep[k] = a
+        if not c['end']:
+            ips.setdefault(a['user'], set()).add(c['ip'])
+    for u in db:
+        if not lock or 0 < (u.get('locked_until') or 0) <= now:
+            u['locked_until'] = 0
+        q = float(u.get('quota') or 0)
+        u['qblocked'] = q > 0 and int(u.get('used') or 0) >= q * GB
+        lim = int(u.get('ip') or 0)
+        over = lock and lim > 0 and len(ips.get(u['user'], ())) > lim
+        # harus melebihi terus-menerus selama GRACE detik (bukan jumlah pemeriksaan),
+        # supaya koneksi lama sempat terputus saat user ganti jaringan
+        since = int(u.get('over_since') or 0) or now
+        u['over_since'] = since if over else 0
+        if over and now - since >= GRACE:
+            u['locked_until'], u['over_since'] = now + LOCK_SECS, 0
+    save(db_path, db)
+    save(acct_path, keep)
+
+
+def ssh_online(state_path, acct_path):
+    state, acct = read_dict(state_path), read_dict(acct_path)
+    for k, c in state.items():
+        if k in acct and not c['end']:
+            print(acct[k]['user'], c['ip'])
+
+
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'sshacct' and len(sys.argv) >= 6:
+        ssh_account(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] != '0')
+        sys.exit(0)
+    if cmd == 'sshonline' and len(sys.argv) >= 4:
+        ssh_online(sys.argv[2], sys.argv[3])
+        sys.exit(0)
     if cmd == 'enforce' and len(sys.argv) >= 5:
         print(enforce(sys.argv[2], sys.argv[3], sys.argv[4], lock=(len(sys.argv) < 6 or sys.argv[5] != '0')))
     elif cmd == 'online' and len(sys.argv) >= 3:
@@ -610,20 +695,29 @@ __TUNNELKU_TKPY__
   cat > /usr/local/lib/tunnelku/wsssh.py <<'__TUNNELKU_WSSSH__'
 #!/usr/bin/env python3
 # tunnelku - jembatan HTTP Upgrade (websocket) -> SSH lokal
+# port 10022: websocket (dari nginx), port 10023: TCP polos (dari SlowDNS)
 import asyncio
+import json
+import os
 import sys
+import time
 
-LISTEN_PORT = 10022
+WS_PORT, RAW_PORT = 10022, 10023
 SSH_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 22
+STATE = os.environ.get('TK_STATE', '/run/tunnelku-wsssh/state.json')
+KEEP = 900  # detik: data koneksi yang sudah tutup disimpan untuk dihitung
 REPLY = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+RUN = '%d-%d' % (time.time(), os.getpid())
+conns, seq = {}, 0
 
 
-async def pipe(r, w):
+async def pipe(r, w, c):
     try:
         while True:
             data = await r.read(65536)
             if not data:
                 break
+            c['bytes'] += len(data)
             w.write(data)
             await w.drain()
     except OSError:
@@ -632,22 +726,61 @@ async def pipe(r, w):
         w.close()
 
 
-async def handle(cr, cw):
+async def relay(cr, cw, ip, reply):
+    global seq
     try:
-        await asyncio.wait_for(cr.readuntil(b'\r\n\r\n'), 15)
         sr, sw = await asyncio.open_connection('127.0.0.1', SSH_PORT)
-        cw.write(REPLY)
+        cw.write(reply)
         await cw.drain()
+    except OSError:
+        cw.close()
+        return
+    seq += 1
+    c = {'port': sw.get_extra_info('sockname')[1], 'ip': ip,
+         'start': int(time.time()), 'end': 0, 'bytes': 0}
+    conns['%s-%d' % (RUN, seq)] = c
+    try:
+        await asyncio.gather(pipe(cr, sw, c), pipe(sr, cw, c))
+    finally:
+        c['end'] = int(time.time())
+
+
+async def handle_ws(cr, cw):
+    try:
+        head = await asyncio.wait_for(cr.readuntil(b'\r\n\r\n'), 15)
     except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
         cw.close()
         return
-    await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+    ip = '-'
+    for line in head.decode('latin-1').split('\r\n'):
+        k, _, v = line.partition(':')
+        if k.strip().lower() == 'x-real-ip':
+            ip = v.strip()[:45]
+    await relay(cr, cw, ip, REPLY)
+
+
+async def handle_raw(cr, cw):
+    await relay(cr, cw, 'slowdns', b'')
+
+
+def flush():
+    now = time.time()
+    for k in [k for k, c in conns.items() if c['end'] and now - c['end'] > KEEP]:
+        del conns[k]
+    try:
+        with open(STATE + '.tmp', 'w') as f:
+            json.dump(conns, f)
+        os.replace(STATE + '.tmp', STATE)
+    except OSError as e:
+        print('gagal menulis state:', e, file=sys.stderr)
 
 
 async def main():
-    server = await asyncio.start_server(handle, '127.0.0.1', LISTEN_PORT)
-    async with server:
-        await server.serve_forever()
+    await asyncio.start_server(handle_ws, '127.0.0.1', WS_PORT)
+    await asyncio.start_server(handle_raw, '127.0.0.1', RAW_PORT)
+    while True:
+        flush()
+        await asyncio.sleep(2)
 
 
 asyncio.run(main())
@@ -757,6 +890,9 @@ SSH_UNIT="/etc/systemd/system/tunnelku-wsssh.service"
 FW_UNIT="/etc/systemd/system/tunnelku-sshfw.service"
 UDP_UNIT="/etc/systemd/system/tunnelku-udpgw.service"
 
+SSH_STATE="/run/tunnelku-wsssh/state.json"
+SSH_ACCT="$ETC/ssh-acct.json"
+
 ssh_db_init() { [ -s "$SSH_DB" ] || echo '[]' > "$SSH_DB"; chmod 600 "$SSH_DB"; }
 
 # akun tunnel tidak boleh mengakses layanan lokal VPS (kecuali DNS)
@@ -782,7 +918,14 @@ setup_sshws() {
   grep -qE '^\s*Include\s+/etc/ssh/sshd_config.d/' /etc/ssh/sshd_config \
     || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
   cat > "$SSHD_DROP" <<CONF
+Match Group $SSH_GROUP Address *,!127.0.0.1,!::1
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication no
+
 Match Group $SSH_GROUP
+    ClientAliveInterval 30
+    ClientAliveCountMax 3
     Banner $ETC/ssh-banner
     PasswordAuthentication yes
     AllowTcpForwarding local
@@ -809,6 +952,7 @@ After=network.target
 [Service]
 ExecStart=/usr/bin/python3 /usr/local/lib/$NAME/wsssh.py ${port:-22}
 DynamicUser=yes
+RuntimeDirectory=tunnelku-wsssh
 Restart=always
 LimitNOFILE=65535
 
@@ -844,7 +988,14 @@ WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
   systemctl enable tunnelku-sshfw tunnelku-wsssh tunnelku-udpgw >/dev/null 2>&1
-  systemctl restart tunnelku-sshfw tunnelku-wsssh tunnelku-udpgw
+  systemctl restart tunnelku-sshfw tunnelku-wsssh tunnelku-udpgw || return 1
+  # SlowDNS lama masih langsung ke sshd: alihkan lewat jembatan agar ikut dihitung
+  if [ -f "$SDNS_UNIT" ]; then
+    sed -i -E '/^ExecStart=/s/127\.0\.0\.1:[0-9]+$/127.0.0.1:10023/' "$SDNS_UNIT"
+    systemctl daemon-reload
+    systemctl try-restart tunnelku-slowdns
+  fi
+  return 0
 }
 
 ssh_sys_add() { # user password
@@ -859,11 +1010,12 @@ ssh_sys_del() {
   userdel "$1"
 }
 
-_ssh_add() { # user password detik
+_ssh_add() { # user password detik [limit_ip] [kuota_gb]
   id "$1" >/dev/null 2>&1 && { warn "Nama itu sudah dipakai di sistem."; return 1; }
   ssh_sys_add "$1" "$2" || { ssh_sys_del "$1"; return 1; }
   jq --arg u "$1" --arg p "$2" --argjson e "$(( $(date +%s) + $3 ))" \
-     '. += [{user:$u, pass:$p, exp:$e}]' "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB"
+     --argjson ip "${4:-0}" --argjson q "${5:-0}" \
+     '. += [{user:$u, pass:$p, exp:$e, ip:$ip, quota:$q, used:0}]' "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB"
 }
 
 _ssh_del() {
@@ -890,6 +1042,38 @@ _ssh_sync() {
     if id "$u" >/dev/null 2>&1 && [ "$(id -gn "$u")" != "$SSH_GROUP" ]; then continue; fi
     ssh_sys_add "$u" "$p"
   done < <(jq -r '.[] | [.user,.pass] | @tsv' "$SSH_DB")
+  _ssh_apply
+}
+
+# kunci / buka akun sistem sesuai status di database
+_ssh_apply() {
+  local u b
+  while IFS=$'\t' read -r u b; do
+    [ "$(id -gn "$u" 2>/dev/null)" = "$SSH_GROUP" ] || continue
+    if [ "$b" = true ]; then
+      usermod -L "$u"; pkill -KILL -u "$u" 2>/dev/null
+    elif [ "$(passwd -S "$u" 2>/dev/null | awk '{print $2}')" = L ]; then
+      usermod -U "$u"
+    fi
+  done < <(jq -r '.[] | [.user, (((.qblocked // false) or ((.locked_until // 0) > 0))|tostring)] | @tsv' "$SSH_DB")
+}
+
+_ssh_enforce() {
+  local lock=0
+  iplock_on && lock=1
+  python3 "$TKPY" sshacct "$SSH_DB" "$SSH_STATE" "$SSH_ACCT" "$lock" || return 1
+  _ssh_apply
+}
+
+_ssh_set_limits() { # user limit_ip kuota_gb
+  jq --arg u "$1" --argjson ip "$2" --argjson q "$3" \
+     'map(if .user==$u then (.ip = $ip | .quota = $q | .locked_until = 0 | .over_since = 0 | .qblocked = (($q > 0) and ((.used // 0) >= ($q * 1073741824)))) else . end)' \
+     "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB" && _ssh_apply
+}
+
+_ssh_reset_usage() { # user
+  jq --arg u "$1" 'map(if .user==$u then (.used = 0 | .qblocked = false | .locked_until = 0 | .over_since = 0) else . end)' \
+     "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB" && _ssh_apply
 }
 
 ssh_add()     { locked _ssh_add "$@"; }
@@ -897,6 +1081,9 @@ ssh_del()     { locked _ssh_del "$@"; }
 ssh_renew()   { locked _ssh_renew "$@"; }
 ssh_cleanup() { [ -s "$SSH_DB" ] || return 0; locked _ssh_cleanup; }
 ssh_sync()    { [ -s "$SSH_DB" ] || return 0; locked _ssh_sync; }
+ssh_enforce() { [ -s "$SSH_DB" ] || return 0; locked _ssh_enforce; }
+ssh_set_limits()  { locked _ssh_set_limits "$@"; }
+ssh_reset_usage() { locked _ssh_reset_usage "$@"; }
 
 show_ssh() { # user
   local d p e L="————————————————————————————————————"
@@ -907,6 +1094,11 @@ show_ssh() { # user
   if [ -s "$SDNS_DIR/server.pub" ]; then
     printf '%-15s: %s\n' "NS Domain" "$(cat "$SDNS_DIR/ns")" "Public Key" "$(cat "$SDNS_DIR/server.pub")"
   fi
+  local lip lq lu
+  read -r lip lq lu < <(jq -r --arg u "$1" '.[] | select(.user==$u) | [(.ip // 0), (.quota // 0), (.used // 0)] | @tsv' "$SSH_DB")
+  [ "$lip" = 0 ] && lip="Unlimited" || { lip="$lip IP"; iplock_on || lip="$lip (tanpa kunci otomatis)"; }
+  [ "$lq" = 0 ] && lq="Unlimited" || lq="$lq GB"
+  printf '%-15s: %s\n' "Limit IP" "$lip" "Kuota" "$lq (terpakai $(hb "$lu"))"
   echo "$L"; echo "Payload:"
   echo "GET /ssh-ws HTTP/1.1[crlf]Host: $d[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
   echo "$L"
@@ -918,7 +1110,8 @@ ssh_trial() {
   [[ $m =~ ^[1-9][0-9]*$ ]] || { warn "Durasi tidak valid."; return 1; }
   u="trial$(tr -dc 'a-z0-9' </dev/urandom | head -c 5)"
   p=$(tr -dc 'a-z0-9' </dev/urandom | head -c 8)
-  ssh_add "$u" "$p" $((m*60)) || { warn "Gagal membuat akun."; return 1; }
+  ask_limits 2 1 || return 1
+  ssh_add "$u" "$p" $((m*60)) "$LIM_IP" "$LIM_Q" || { warn "Gagal membuat akun."; return 1; }
   clear; show_ssh "$u"
   echo " (akun trial dihapus otomatis maksimal 5 menit setelah kedaluwarsa)"
 }
@@ -988,7 +1181,7 @@ slowdns_build() {
 }
 
 slowdns_install() {
-  local ns old sshport
+  local ns old
   old=$(cat "$SDNS_DIR/ns" 2>/dev/null)
   echo " Isi subdomain NS untuk SlowDNS, contoh: slow.domainkamu.com"
   read -rp " NS domain${old:+ [$old]}: " ns; ns=${ns:-$old}
@@ -1000,7 +1193,6 @@ slowdns_install() {
     "$SDNS_BIN" -gen-key -privkey-file "$SDNS_DIR/server.key" -pubkey-file "$SDNS_DIR/server.pub" || return 1
   fi
   echo "$ns" > "$SDNS_DIR/ns"
-  sshport=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')
   cat > "$SDNS_UNIT" <<UNIT
 [Unit]
 Description=tunnelku SlowDNS (dnstt)
@@ -1009,7 +1201,7 @@ Wants=network-online.target
 
 [Service]
 ExecStartPre=/bin/bash -c '. /usr/local/lib/$NAME/common.sh; slowdns_fw add'
-ExecStart=$SDNS_BIN -udp :$SDNS_PORT -privkey-file $SDNS_DIR/server.key $ns 127.0.0.1:${sshport:-22}
+ExecStart=$SDNS_BIN -udp :$SDNS_PORT -privkey-file $SDNS_DIR/server.key $ns 127.0.0.1:10023
 ExecStopPost=/bin/bash -c '. /usr/local/lib/$NAME/common.sh; slowdns_fw del'
 Restart=always
 RestartSec=3
@@ -1060,6 +1252,51 @@ slowdns_menu() {
   esac
 }
 
+ssh_list() {
+  local u e ip q used qb lu st qt
+  printf " %-14s %-16s %-3s %-22s %s\n" USERNAME EXPIRED IP "PAKAI/KUOTA" STATUS
+  while IFS=$'\t' read -r u e ip q used qb lu; do
+    st="OK"; qt="Unlimited"
+    [ "$q" != 0 ] && qt="${q}GB"
+    [ "$lu" != 0 ] && st="TERKUNCI (limit IP)"
+    [ "$qb" = true ] && st="KUOTA HABIS"
+    printf " %-14s %-16s %-3s %-22s %s\n" "$u" "$(fmt_date "$e")" "$ip" "$(hb "$used") / $qt" "$st"
+  done < <(jq -r '.[] | [.user, .exp, (.ip // 0), (.quota // 0), (.used // 0), (.qblocked // false), (.locked_until // 0)] | map(tostring) | @tsv' "$SSH_DB")
+}
+
+ssh_limits() { # user
+  local o cip cq
+  read -r cip cq < <(jq -r --arg u "$1" '.[] | select(.user==$u) | [(.ip // 0), (.quota // 0)] | @tsv' "$SSH_DB")
+  echo " Akun: $1   (limit IP: $cip, kuota: $cq GB)"
+  echo " [1] Ubah limit IP & kuota"
+  echo " [2] Reset pemakaian & buka blokir/kunci"
+  read -rp " Pilih: " o
+  case "$o" in
+    1) ask_limits "$cip" "$cq" && ssh_set_limits "$1" "$LIM_IP" "$LIM_Q" && ok "Limit diperbarui." ;;
+    2) ssh_reset_usage "$1" && ok "Pemakaian di-reset, akun dibuka." ;;
+  esac
+}
+
+ssh_check_login() {
+  local pairs u lim ips n mark any=0
+  ssh_enforce
+  pairs=$(python3 "$TKPY" sshonline "$SSH_STATE" "$SSH_ACCT")
+  printf " %-14s %-4s %-5s %s\n" USERNAME IP LIMIT ALAMAT-IP
+  while IFS=$'\t' read -r u lim; do
+    ips=$(awk -v u="$u" '$1==u{print $2}' <<<"$pairs" | sort -u | paste -sd, -)
+    [ -n "$ips" ] || continue
+    any=1
+    n=$(tr ',' '\n' <<<"$ips" | wc -l)
+    mark=""; [ "$lim" != 0 ] && [ "$n" -gt "$lim" ] && mark=" <-- melebihi"
+    [ "$lim" = 0 ] && lim="-"
+    printf " %-14s %-4s %-5s %s%s\n" "$u" "$n" "$lim" "$ips" "$mark"
+  done < <(jq -r '.[] | [.user, (.ip // 0)] | @tsv' "$SSH_DB")
+  [ "$any" -eq 1 ] || echo " Tidak ada user SSH yang sedang login."
+  echo
+  iplock_on || echo " Kunci otomatis OFF (aktifkan di Features > [10])."
+  echo " Catatan: koneksi SlowDNS tampil sebagai 'slowdns' (IP asli tidak terbaca)."
+}
+
 ssh_menu() {
   local opt u p days n
   while true; do
@@ -1072,6 +1309,8 @@ ssh_menu() {
     line "[6] Trial Account SSH"
     line "[7] Change Banner SSH"
     line "[8] SlowDNS"
+    line "[9] Limit IP / Kuota SSH"
+    line "[10] Check User Login SSH"
     line "[x] Back"
     sep
     read -rp " Select Menu : " opt
@@ -1082,9 +1321,10 @@ ssh_menu() {
          [[ $p =~ ^[A-Za-z0-9_@.#-]{6,32}$ ]] || { warn "Password tidak valid."; pause; continue; }
          read -rp " Expired (hari) [30]: " days; days=${days:-30}
          [[ $days =~ ^[1-9][0-9]*$ ]] || { warn "Masa aktif tidak valid."; pause; continue; }
-         ssh_add "$u" "$p" $((days*86400)) && { clear; show_ssh "$u"; }
+         ask_limits 2 0 || { pause; continue; }
+         ssh_add "$u" "$p" $((days*86400)) "$LIM_IP" "$LIM_Q" && { clear; show_ssh "$u"; }
          pause ;;
-      2|3|4) jq -r '.[].user' "$SSH_DB" | nl
+      2|3|4|9) jq -r '.[].user' "$SSH_DB" | nl
          read -rp " Nomor akun (kosong = batal): " n
          [[ $n =~ ^[1-9][0-9]*$ ]] || continue
          u=$(jq -r --argjson i "$((n-1))" '.[$i].user // empty' "$SSH_DB")
@@ -1094,12 +1334,14 @@ ssh_menu() {
               [[ $days =~ ^[1-9][0-9]*$ ]] && ssh_renew "$u" $((days*86400)) && ok "Akun $u diperpanjang." ;;
            3) read -rp " Hapus $u? [y/N]: " p; [[ $p =~ ^[yY]$ ]] && ssh_del "$u" && ok "Akun dihapus." ;;
            4) clear; show_ssh "$u" ;;
+           9) ssh_limits "$u" ;;
          esac
          pause ;;
-      5) jq -r '.[] | [.user, (.exp|todate)] | @tsv' "$SSH_DB"; pause ;;
+      5) ssh_list; pause ;;
       6) ssh_trial; pause ;;
       7) ssh_banner; pause ;;
       8) slowdns_menu; pause ;;
+      10) ssh_check_login; pause ;;
       x|X|0) return ;;
     esac
   done
@@ -1117,12 +1359,12 @@ LIB="/usr/local/lib/tunnelku/common.sh"
 
 case "${1:-}" in
   --expire)  expire_cleanup; ssh_cleanup; exit 0 ;;
-  --enforce) enforce_limits; exit 0 ;;
+  --enforce) enforce_limits; ssh_enforce; exit 0 ;;
   --rebuild) rebuild; exit $? ;;
   -h|--help) echo "Pemakaian: $NAME [--expire|--rebuild]"; exit 0 ;;
 esac
 
-VERSION="v1.3.0"
+VERSION="v1.4.0"
 CYAN='\033[0;36m'; YELLOW='\033[0;33m'; GREEN='\033[0;32m'; RED='\033[0;31m'
 PURPLE='\033[0;35m'; WHITE='\033[1;37m'; NC='\033[0m'
 HR=$(printf '─%.0s' $(seq 1 55))
@@ -1450,6 +1692,7 @@ do_iplock() {
   if iplock_on; then
     ( umask 077; echo off > "$IPLOCK_FILE" )
     enforce_limits
+    ssh_enforce
     ok "Kunci otomatis OFF. Akun yang sedang terkunci sudah dibuka."
   else
     ( umask 077; echo on > "$IPLOCK_FILE" )
