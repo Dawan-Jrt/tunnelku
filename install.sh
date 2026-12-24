@@ -266,7 +266,7 @@ issue_cert() {
   fi
   mkdir -p "$CERT_DIR"
   msg "Meminta sertifikat untuk $d..."
-  "$ACME" --issue -d "$d" --standalone --keylength ec-256 \
+  "$ACME" --issue -d "$d" --standalone --keylength ec-384 \
         --pre-hook "systemctl stop nginx" --post-hook "systemctl start nginx"
   rc=$?
   # rc 2 = sertifikat masih valid, acme.sh melewati penerbitan ulang (aman)
