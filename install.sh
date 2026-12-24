@@ -153,6 +153,19 @@ location /${p%%:*} {
 LOC
   done
 
+  cat >> "$ETC/locations.conf" <<LOC
+location = /ssh-ws {
+    proxy_pass http://127.0.0.1:10022;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade websocket;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host \$host;
+    proxy_buffering off;
+    proxy_read_timeout 86400s;
+    proxy_send_timeout 86400s;
+}
+LOC
+
   : > "$ETC/grpc.conf"
   for p in vless-grpc:10011 vmess-grpc:10012 trojan-grpc:10013; do
     port=${p#*:}
@@ -207,7 +220,7 @@ server {
     server_name _;
     include $ETC/realip.conf;
     include $ETC/locations.conf;
-    location / { default_type text/plain; return 404 "not found\n"; }
+    location / { if (\$http_upgrade ~* websocket) { rewrite ^ /ssh-ws last; } default_type text/plain; return 404 "not found\n"; }
 }
 server {
     listen 443 ssl $h2 default_server;
@@ -221,7 +234,7 @@ server {
     include $ETC/realip.conf;
     include $ETC/locations.conf;
     include $ETC/grpc.conf;
-    location / { default_type text/plain; return 404 "not found\n"; }
+    location / { if (\$http_upgrade ~* websocket) { rewrite ^ /ssh-ws last; } default_type text/plain; return 404 "not found\n"; }
 }
 CONF
   nginx -t >/dev/null 2>&1 || { nginx -t; return 1; }
@@ -439,6 +452,8 @@ show_account() { # proto user id exp
   echo "$L"; printf '%*s%s\n' 13 '' "$up GRPC"; echo "$L"; echo "$lgrpc"
   echo "$L"
 }
+
+. "/usr/local/lib/$NAME/ssh.sh"
 __TUNNELKU_COMMON__
   cat > /usr/local/lib/tunnelku/tk.py <<'__TUNNELKU_TKPY__'
 #!/usr/bin/env python3
@@ -592,6 +607,230 @@ if __name__ == '__main__':
     else:
         sys.exit(2)
 __TUNNELKU_TKPY__
+  cat > /usr/local/lib/tunnelku/wsssh.py <<'__TUNNELKU_WSSSH__'
+#!/usr/bin/env python3
+# tunnelku - jembatan HTTP Upgrade (websocket) -> SSH lokal
+import asyncio
+import sys
+
+LISTEN_PORT = 10022
+SSH_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 22
+REPLY = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+
+
+async def pipe(r, w):
+    try:
+        while True:
+            data = await r.read(65536)
+            if not data:
+                break
+            w.write(data)
+            await w.drain()
+    except OSError:
+        pass
+    finally:
+        w.close()
+
+
+async def handle(cr, cw):
+    try:
+        await asyncio.wait_for(cr.readuntil(b'\r\n\r\n'), 15)
+        sr, sw = await asyncio.open_connection('127.0.0.1', SSH_PORT)
+        cw.write(REPLY)
+        await cw.drain()
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        cw.close()
+        return
+    await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+
+
+async def main():
+    server = await asyncio.start_server(handle, '127.0.0.1', LISTEN_PORT)
+    async with server:
+        await server.serve_forever()
+
+
+asyncio.run(main())
+__TUNNELKU_WSSSH__
+  cat > /usr/local/lib/tunnelku/ssh.sh <<'__TUNNELKU_SSH__'
+#!/bin/bash
+# tunnelku - akun SSH WebSocket
+SSH_DB="$ETC/ssh.json"
+SSH_GROUP="tunnelku-ssh"
+SSHD_DROP="/etc/ssh/sshd_config.d/00-tunnelku.conf"
+SSH_UNIT="/etc/systemd/system/tunnelku-wsssh.service"
+FW_UNIT="/etc/systemd/system/tunnelku-sshfw.service"
+
+ssh_db_init() { [ -s "$SSH_DB" ] || echo '[]' > "$SSH_DB"; chmod 600 "$SSH_DB"; }
+
+# akun tunnel tidak boleh mengakses layanan lokal VPS (kecuali DNS)
+ssh_fw() {
+  local c
+  for c in iptables ip6tables; do
+    command -v "$c" >/dev/null || continue
+    local rule=(OUTPUT -o lo -m owner --gid-owner "$SSH_GROUP" -m conntrack --ctstate NEW -p tcp ! --dport 53 -j REJECT)
+    "$c" -C "${rule[@]}" 2>/dev/null || "$c" -I "${rule[@]}"
+  done
+}
+
+setup_sshws() {
+  local port
+  getent group "$SSH_GROUP" >/dev/null || groupadd "$SSH_GROUP" || return 1
+  mkdir -p /run/sshd /etc/ssh/sshd_config.d
+  grep -qE '^\s*Include\s+/etc/ssh/sshd_config.d/' /etc/ssh/sshd_config \
+    || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+  cat > "$SSHD_DROP" <<CONF
+Match Group $SSH_GROUP
+    PasswordAuthentication yes
+    AllowTcpForwarding local
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /bin/false
+CONF
+  # semua koneksi websocket terlihat dari 127.0.0.1: jangan sampai ikut kena penalti
+  if sshd -T 2>/dev/null | grep -qi '^persourcepenaltyexemptlist'; then
+    sed -i '1i PerSourcePenaltyExemptList 127.0.0.1' "$SSHD_DROP"
+  fi
+  sshd -t || { rm -f "$SSHD_DROP"; warn "Konfigurasi sshd tidak valid."; return 1; }
+  systemctl reload ssh 2>/dev/null || systemctl restart ssh || return 1
+  port=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')
+
+  cat > "$SSH_UNIT" <<UNIT
+[Unit]
+Description=tunnelku SSH websocket
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/$NAME/wsssh.py ${port:-22}
+DynamicUser=yes
+Restart=always
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat > "$FW_UNIT" <<UNIT
+[Unit]
+Description=tunnelku pembatas akun SSH
+After=network-pre.target ufw.service netfilter-persistent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c '. /usr/local/lib/$NAME/common.sh; ssh_fw'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable tunnelku-sshfw tunnelku-wsssh >/dev/null 2>&1
+  systemctl restart tunnelku-sshfw tunnelku-wsssh
+}
+
+ssh_sys_add() { # user password
+  id "$1" >/dev/null 2>&1 || useradd -M -N -g "$SSH_GROUP" -s /bin/false "$1" || return 1
+  echo "$1:$2" | chpasswd
+}
+
+# hanya hapus akun sistem yang memang anggota grup tunnelku
+ssh_sys_del() {
+  [ "$(id -gn "$1" 2>/dev/null)" = "$SSH_GROUP" ] || return 0
+  pkill -KILL -u "$1" 2>/dev/null
+  userdel "$1"
+}
+
+_ssh_add() { # user password detik
+  id "$1" >/dev/null 2>&1 && { warn "Nama itu sudah dipakai di sistem."; return 1; }
+  ssh_sys_add "$1" "$2" || { ssh_sys_del "$1"; return 1; }
+  jq --arg u "$1" --arg p "$2" --argjson e "$(( $(date +%s) + $3 ))" \
+     '. += [{user:$u, pass:$p, exp:$e}]' "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB"
+}
+
+_ssh_del() {
+  ssh_sys_del "$1"
+  jq --arg u "$1" 'map(select(.user!=$u))' "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB"
+}
+
+_ssh_renew() { # user detik
+  jq --arg u "$1" --argjson s "$2" --argjson n "$(date +%s)" \
+     'map(if .user==$u then .exp = ((if .exp>$n then .exp else $n end) + $s) else . end)' \
+     "$SSH_DB" > "$SSH_DB.tmp" && mv "$SSH_DB.tmp" "$SSH_DB"
+}
+
+_ssh_cleanup() {
+  local u
+  for u in $(jq -r --argjson n "$(date +%s)" '.[] | select(.exp<=$n) | .user' "$SSH_DB"); do _ssh_del "$u"; done
+}
+
+# buat ulang akun sistem dari database (dipakai setelah restore)
+_ssh_sync() {
+  local u p
+  while IFS=$'\t' read -r u p; do
+    [ -n "$u" ] || continue
+    if id "$u" >/dev/null 2>&1 && [ "$(id -gn "$u")" != "$SSH_GROUP" ]; then continue; fi
+    ssh_sys_add "$u" "$p"
+  done < <(jq -r '.[] | [.user,.pass] | @tsv' "$SSH_DB")
+}
+
+ssh_add()     { locked _ssh_add "$@"; }
+ssh_del()     { locked _ssh_del "$@"; }
+ssh_renew()   { locked _ssh_renew "$@"; }
+ssh_cleanup() { [ -s "$SSH_DB" ] || return 0; locked _ssh_cleanup; }
+ssh_sync()    { [ -s "$SSH_DB" ] || return 0; locked _ssh_sync; }
+
+show_ssh() { # user
+  local d p e L="————————————————————————————————————"
+  d=$(cat "$DOMAIN_FILE" 2>/dev/null)
+  IFS=$'\t' read -r p e < <(jq -r --arg u "$1" '.[] | select(.user==$u) | [.pass, (.exp|tostring)] | @tsv' "$SSH_DB")
+  echo "$L"; echo "            SSH WEBSOCKET"; echo "$L"
+  printf '%-15s: %s\n' "Host" "$d" "Username" "$1" "Password" "$p" "Port WS" "80" "Port WS TLS" "443" "SNI" "$d" "Path" "/ssh-ws" "Expired On" "$(fmt_date "$e")"
+  echo "$L"; echo "Payload:"
+  echo "GET /ssh-ws HTTP/1.1[crlf]Host: $d[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+  echo "$L"
+}
+
+ssh_menu() {
+  local opt u p days n
+  while true; do
+    header_sub "SSH WEBSOCKET"
+    line "[1] Create Account SSH"
+    line "[2] Renew Account SSH"
+    line "[3] Delete Account SSH"
+    line "[4] Check Config User"
+    line "[5] List Account SSH"
+    line "[x] Back"
+    sep
+    read -rp " Select Menu : " opt
+    case "$opt" in
+      1) read -rp " Username (huruf kecil/angka/_ , 3-20): " u
+         [[ $u =~ ^[a-z][a-z0-9_]{2,19}$ ]] || { warn "Username tidak valid."; pause; continue; }
+         read -rp " Password (6-32, tanpa spasi/titik dua): " p
+         [[ $p =~ ^[A-Za-z0-9_@.#-]{6,32}$ ]] || { warn "Password tidak valid."; pause; continue; }
+         read -rp " Expired (hari) [30]: " days; days=${days:-30}
+         [[ $days =~ ^[1-9][0-9]*$ ]] || { warn "Masa aktif tidak valid."; pause; continue; }
+         ssh_add "$u" "$p" $((days*86400)) && { clear; show_ssh "$u"; }
+         pause ;;
+      2|3|4) jq -r '.[].user' "$SSH_DB" | nl
+         read -rp " Nomor akun (kosong = batal): " n
+         [[ $n =~ ^[1-9][0-9]*$ ]] || continue
+         u=$(jq -r --argjson i "$((n-1))" '.[$i].user // empty' "$SSH_DB")
+         [ -n "$u" ] || continue
+         case "$opt" in
+           2) read -rp " Tambah masa aktif (hari): " days
+              [[ $days =~ ^[1-9][0-9]*$ ]] && ssh_renew "$u" $((days*86400)) && ok "Akun $u diperpanjang." ;;
+           3) read -rp " Hapus $u? [y/N]: " p; [[ $p =~ ^[yY]$ ]] && ssh_del "$u" && ok "Akun dihapus." ;;
+           4) clear; show_ssh "$u" ;;
+         esac
+         pause ;;
+      5) jq -r '.[] | [.user, (.exp|todate)] | @tsv' "$SSH_DB"; pause ;;
+      x|X|0) return ;;
+    esac
+  done
+}
+__TUNNELKU_SSH__
   cat > /usr/local/bin/tunnelku <<'__TUNNELKU_MENU__'
 #!/bin/bash
 # tunnelku - menu pengelola (tampilan box)
@@ -603,7 +842,7 @@ LIB="/usr/local/lib/tunnelku/common.sh"
 [ "$(id -u)" -eq 0 ] || die "Jalankan sebagai root."
 
 case "${1:-}" in
-  --expire)  expire_cleanup; exit 0 ;;
+  --expire)  expire_cleanup; ssh_cleanup; exit 0 ;;
   --enforce) enforce_limits; exit 0 ;;
   --rebuild) rebuild; exit $? ;;
   -h|--help) echo "Pemakaian: $NAME [--expire|--rebuild]"; exit 0 ;;
@@ -1009,7 +1248,7 @@ do_restore() {
   fi
   read -rp " Ini menimpa data akun & sertifikat saat ini. Lanjut? [y/N]: " y
   [[ $y =~ ^[yY]$ ]] || return
-  locked tar xzf "$f" -C / && write_nginx && rebuild && ok "Restore selesai."
+  locked tar xzf "$f" -C / && write_nginx && rebuild && ssh_db_init && ssh_sync && ok "Restore selesai."
   pause
 }
 
@@ -1036,6 +1275,16 @@ do_uninstall() {
   systemctl stop xray 2>/dev/null
   bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ remove >/dev/null 2>&1
   [ -n "$d" ] && [ -x "$ACME" ] && "$ACME" --remove -d "$d" --ecc >/dev/null 2>&1
+  local u
+  for u in $(jq -r '.[].user' "$SSH_DB" 2>/dev/null); do ssh_sys_del "$u"; done
+  systemctl disable --now tunnelku-wsssh tunnelku-sshfw >/dev/null 2>&1
+  local c
+  for c in iptables ip6tables; do
+    "$c" -D OUTPUT -o lo -m owner --gid-owner "$SSH_GROUP" -m conntrack --ctstate NEW -p tcp ! --dport 53 -j REJECT 2>/dev/null
+  done
+  rm -f "$SSHD_DROP" "$SSH_UNIT" "$FW_UNIT"
+  systemctl daemon-reload; systemctl reload ssh 2>/dev/null
+  groupdel "$SSH_GROUP" 2>/dev/null
   rm -f "$NGX_CONF" "/etc/cron.d/$NAME" "$REBOOT_CRON"
   systemctl reload nginx 2>/dev/null
   rm -rf "$ETC" "/usr/local/lib/$NAME" "/usr/local/bin/$NAME"
@@ -1050,7 +1299,8 @@ while true; do
   line "[2] VLESS ACCOUNT        [6] FEATURES"
   line "[3] TROJAN ACCOUNT       [7] CHECK SERVICES"
   line "[4] TRIAL ACCOUNT        [8] BACKUP / RESTORE"
-  line "[9] UNINSTALL SCRIPT     [x] EXIT"
+  line "[9] UNINSTALL SCRIPT     [10] SSH WEBSOCKET"
+  line "[x] EXIT"
   sep
   top
   printf "${CYAN}│${NC}  %-10s:  %s\n" Version "$VERSION" Owner "$(brand_get owner '-')" Telegram "$(brand_get telegram '-')"
@@ -1060,6 +1310,7 @@ while true; do
     1) proto_menu vmess ;; 2) proto_menu vless ;; 3) proto_menu trojan ;;
     4) do_trial ;; 5) change_domain_menu ;; 6) features_menu ;;
     7) check_services ;; 8) backup_menu ;; 9) do_uninstall ;;
+    10) ssh_menu ;;
     x|X|0|q) clear; exit 0 ;;
   esac
 done
@@ -1086,7 +1337,7 @@ fi
 msg "Memasang paket... (log: $LOG)"
 run_log apt-get update -y
 export DEBIAN_FRONTEND=noninteractive
-run_log apt-get install -y curl jq nginx socat cron openssl tar ca-certificates unzip iproute2 util-linux vnstat python3 \
+run_log apt-get install -y curl jq nginx socat cron openssl tar ca-certificates unzip iproute2 util-linux vnstat python3 openssh-server iptables procps \
   || { tail -n 15 "$LOG"; die "Gagal memasang paket dasar. Log lengkap: $LOG"; }
 
 msg "Memasang Xray..."
@@ -1107,6 +1358,10 @@ drop_old_cert "$OLD_DOMAIN" "$DOMAIN"
 write_nginx || die "Konfigurasi nginx gagal."
 rebuild || die "Konfigurasi Xray gagal."
 systemctl enable --now xray >/dev/null 2>&1
+msg "Memasang SSH WebSocket..."
+ssh_db_init
+setup_sshws || die "SSH WebSocket gagal dipasang."
+ssh_sync
 
 printf '%s\n' \
   "*/5 * * * * root /usr/local/bin/tunnelku --expire >/dev/null 2>&1" \
