@@ -1818,11 +1818,11 @@ do_uninstall() {
 # ---------- menu utama ----------
 while true; do
   header_main
-  line "[1] SSH WEBSOCKET        [5] CHANGE DOMAIN VPS"
-  line "[2] VLESS ACCOUNT        [6] FEATURES"
-  line "[3] TROJAN ACCOUNT       [7] CHECK SERVICES"
-  line "[4] TRIAL ACCOUNT        [8] BACKUP / RESTORE"
-  line "[9] UNINSTALL SCRIPT     [10] VMESS ACCOUNT"
+  line "[1] SSH WEBSOCKET        [6] CHANGE DOMAIN VPS"
+  line "[2] VMESS ACCOUNT        [7] FEATURES"
+  line "[3] VLESS ACCOUNT        [8] CHECK SERVICES"
+  line "[4] TROJAN ACCOUNT       [9] BACKUP / RESTORE"
+  line "[5] TRIAL ACCOUNT        [10] UNINSTALL SCRIPT"
   line "[x] EXIT"
   sep
   top
@@ -1830,10 +1830,10 @@ while true; do
   bot
   read -rp " Select Menu : " opt
   case "$opt" in
-    1) ssh_menu ;; 2) proto_menu vless ;; 3) proto_menu trojan ;;
-    4) do_trial ;; 5) change_domain_menu ;; 6) features_menu ;;
-    7) check_services ;; 8) backup_menu ;; 9) do_uninstall ;;
-    10) proto_menu vmess ;;
+    1) ssh_menu ;; 2) proto_menu vmess ;; 3) proto_menu vless ;;
+    4) proto_menu trojan ;; 5) do_trial ;; 6) change_domain_menu ;;
+    7) features_menu ;; 8) check_services ;; 9) backup_menu ;;
+    10) do_uninstall ;;
     x|X|0|q) clear; exit 0 ;;
   esac
 done
