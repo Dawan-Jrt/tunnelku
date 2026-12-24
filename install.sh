@@ -903,6 +903,7 @@ header_main() {
   bot
   top; title "LIST ACCOUNTS"; mid
   printf "${CYAN}│${NC} %-14s: ${WHITE}%-4s${NC} ACCOUNT\n" VMESS "${nv:-0}" VLESS "${nl:-0}" TROJAN "${nt:-0}"
+  printf "${CYAN}│${NC} %-14s: ${WHITE}%-4s${NC} ACCOUNT\n" SSH "$(jq length "$ETC/ssh.json" 2>/dev/null || echo 0)"
   bot
 }
 
