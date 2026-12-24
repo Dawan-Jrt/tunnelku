@@ -677,10 +677,13 @@ setup_sshws() {
   local port
   getent group "$SSH_GROUP" >/dev/null || groupadd "$SSH_GROUP" || return 1
   mkdir -p /run/sshd /etc/ssh/sshd_config.d
+  [ -f "$ETC/ssh-banner" ] || : > "$ETC/ssh-banner"
+  chmod 644 "$ETC/ssh-banner"
   grep -qE '^\s*Include\s+/etc/ssh/sshd_config.d/' /etc/ssh/sshd_config \
     || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
   cat > "$SSHD_DROP" <<CONF
 Match Group $SSH_GROUP
+    Banner $ETC/ssh-banner
     PasswordAuthentication yes
     AllowTcpForwarding local
     AllowStreamLocalForwarding no
@@ -792,6 +795,31 @@ show_ssh() { # user
   echo "$L"
 }
 
+ssh_trial() {
+  local m u p
+  read -rp " Durasi trial (menit) [60]: " m; m=${m:-60}
+  [[ $m =~ ^[1-9][0-9]*$ ]] || { warn "Durasi tidak valid."; return 1; }
+  u="trial$(tr -dc 'a-z0-9' </dev/urandom | head -c 5)"
+  p=$(tr -dc 'a-z0-9' </dev/urandom | head -c 8)
+  ssh_add "$u" "$p" $((m*60)) || { warn "Gagal membuat akun."; return 1; }
+  clear; show_ssh "$u"
+  echo " (akun trial dihapus otomatis maksimal 5 menit setelah kedaluwarsa)"
+}
+
+ssh_banner() {
+  local f="$ETC/ssh-banner" line text="" y
+  echo " Banner sekarang:"; cat "$f" 2>/dev/null; echo
+  echo " Ketik/tempel banner baru (boleh HTML). Akhiri dengan baris: END"
+  echo " Langsung END = hapus banner."
+  while IFS= read -r line; do
+    [ "$line" = "END" ] && break
+    text+="$line"$'\n'
+  done
+  read -rp " Simpan? [y/N]: " y
+  [[ $y =~ ^[yY]$ ]] || return 0
+  printf '%s' "$text" > "$f" && chmod 644 "$f" && ok "Banner disimpan."
+}
+
 ssh_menu() {
   local opt u p days n
   while true; do
@@ -801,6 +829,8 @@ ssh_menu() {
     line "[3] Delete Account SSH"
     line "[4] Check Config User"
     line "[5] List Account SSH"
+    line "[6] Trial Account SSH"
+    line "[7] Change Banner SSH"
     line "[x] Back"
     sep
     read -rp " Select Menu : " opt
@@ -826,6 +856,8 @@ ssh_menu() {
          esac
          pause ;;
       5) jq -r '.[] | [.user, (.exp|todate)] | @tsv' "$SSH_DB"; pause ;;
+      6) ssh_trial; pause ;;
+      7) ssh_banner; pause ;;
       x|X|0) return ;;
     esac
   done
@@ -911,9 +943,9 @@ header_sub() { clear; top; title "$(brand_get name 'TUNNELKU VPN') - ${1:-SUB ME
 
 # ---------- pemilihan akun ----------
 pick_proto() {
-  echo " 1) VLESS   2) VMess   3) Trojan"
-  read -rp " Pilih protokol [1-3]: " p
-  case "$p" in 1) PROTO=vless ;; 2) PROTO=vmess ;; 3) PROTO=trojan ;; *) PROTO="" ;; esac
+  echo " 1) VLESS   2) VMess   3) Trojan   4) SSH"
+  read -rp " Pilih protokol [1-4]: " p
+  case "$p" in 1) PROTO=vless ;; 2) PROTO=vmess ;; 3) PROTO=trojan ;; 4) PROTO=ssh ;; *) PROTO="" ;; esac
   [ -n "$PROTO" ]
 }
 
@@ -976,6 +1008,7 @@ do_create() { # proto
 do_trial() {
   header_sub "TRIAL ACCOUNT"
   pick_proto || { warn "Pilihan tidak valid."; pause; return; }
+  [ "$PROTO" = ssh ] && { ssh_trial; pause; return; }
   local m u id exp
   read -rp " Durasi trial (menit) [60]: " m; m=${m:-60}
   [[ $m =~ ^[0-9]+$ ]] && [ "$m" -ge 1 ] || { warn "Durasi tidak valid."; pause; return; }
