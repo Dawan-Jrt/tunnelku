@@ -907,6 +907,7 @@ show_ssh() { # user
   echo "$L"; echo "Payload:"
   echo "GET /ssh-ws HTTP/1.1[crlf]Host: $d[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
   echo "$L"
+  if [ -s "$SDNS_DIR/server.pub" ]; then slowdns_info; echo "$L"; fi
 }
 
 ssh_trial() {
@@ -934,6 +935,129 @@ ssh_banner() {
   printf '%s' "$text" > "$f" && chmod 644 "$f" && ok "Banner disimpan."
 }
 
+# ---------- SlowDNS (dnstt) ----------
+SDNS_DIR="$ETC/slowdns"
+SDNS_BIN="/usr/local/bin/dnstt-server"
+SDNS_UNIT="/etc/systemd/system/tunnelku-slowdns.service"
+SDNS_PORT=5300
+
+slowdns_fw() { # add | del
+  local c ifc
+  ifc=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [ -n "$ifc" ] || return 1
+  for c in iptables ip6tables; do
+    command -v "$c" >/dev/null || continue
+    local in=(INPUT -p udp --dport "$SDNS_PORT" -j ACCEPT)
+    local nat=(PREROUTING -i "$ifc" -p udp --dport 53 -j REDIRECT --to-ports "$SDNS_PORT")
+    if [ "$1" = add ]; then
+      "$c" -C "${in[@]}" 2>/dev/null || "$c" -I "${in[@]}" 2>/dev/null
+      "$c" -t nat -C "${nat[@]}" 2>/dev/null || "$c" -t nat -I "${nat[@]}" 2>/dev/null
+    else
+      "$c" -D "${in[@]}" 2>/dev/null
+      "$c" -t nat -D "${nat[@]}" 2>/dev/null
+    fi
+  done
+  # minimal aturan IPv4 harus terpasang
+  [ "$1" = del ] || iptables -t nat -C PREROUTING -i "$ifc" -p udp --dport 53 -j REDIRECT --to-ports "$SDNS_PORT"
+}
+
+# kompilasi dnstt-server dari sumber resmi, Go diunduh sementara
+slowdns_build() {
+  [ -x "$SDNS_BIN" ] && return 0
+  local arch tmp info file sum rc=1
+  case "$(dpkg --print-architecture)" in
+    amd64) arch=amd64 ;;
+    arm64) arch=arm64 ;;
+    *) warn "Arsitektur CPU tidak didukung."; return 1 ;;
+  esac
+  # pakai /var/tmp: /tmp sering berupa RAM dan terlalu kecil
+  tmp=$(mktemp -d /var/tmp/sdns.XXXXXX) || return 1
+  info=$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r --arg a "$arch" \
+    '.[0].files[] | select(.os=="linux" and .arch==$a and .kind=="archive") | "\(.filename) \(.sha256)"')
+  read -r file sum <<<"$info"
+  if [ -n "$file" ] && curl -fL -o "$tmp/$file" "https://go.dev/dl/$file" \
+     && echo "$sum  $tmp/$file" | sha256sum -c - && tar xzf "$tmp/$file" -C "$tmp"; then
+    HOME="$tmp" GOPATH="$tmp/gopath" GOCACHE="$tmp/cache" GOBIN="$tmp/bin" CGO_ENABLED=0 \
+      "$tmp/go/bin/go" install -modcacherw www.bamsoftware.com/git/dnstt.git/dnstt-server@latest \
+      && install -m 755 "$tmp/bin/dnstt-server" "$SDNS_BIN" && rc=0
+  fi
+  rm -rf "$tmp"
+  return $rc
+}
+
+slowdns_install() {
+  local ns old sshport
+  old=$(cat "$SDNS_DIR/ns" 2>/dev/null)
+  echo " Isi subdomain NS untuk SlowDNS, contoh: slow.domainkamu.com"
+  read -rp " NS domain${old:+ [$old]}: " ns; ns=${ns:-$old}
+  valid_domain "$ns" || { warn "Domain tidak valid."; return 1; }
+  echo " Memasang SlowDNS, tunggu beberapa menit..."
+  slowdns_build || { warn "Gagal membuat dnstt-server."; return 1; }
+  mkdir -p "$SDNS_DIR" && chmod 700 "$SDNS_DIR"
+  if [ ! -s "$SDNS_DIR/server.key" ] || [ ! -s "$SDNS_DIR/server.pub" ]; then
+    "$SDNS_BIN" -gen-key -privkey-file "$SDNS_DIR/server.key" -pubkey-file "$SDNS_DIR/server.pub" || return 1
+  fi
+  echo "$ns" > "$SDNS_DIR/ns"
+  sshport=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')
+  cat > "$SDNS_UNIT" <<UNIT
+[Unit]
+Description=tunnelku SlowDNS (dnstt)
+After=network-online.target ufw.service netfilter-persistent.service
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/bin/bash -c '. /usr/local/lib/$NAME/common.sh; slowdns_fw add'
+ExecStart=$SDNS_BIN -udp :$SDNS_PORT -privkey-file $SDNS_DIR/server.key $ns 127.0.0.1:${sshport:-22}
+ExecStopPost=/bin/bash -c '. /usr/local/lib/$NAME/common.sh; slowdns_fw del'
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectHome=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable tunnelku-slowdns >/dev/null 2>&1
+  systemctl restart tunnelku-slowdns
+  sleep 2
+  systemctl is-active --quiet tunnelku-slowdns || { warn "Service gagal. Cek: journalctl -u tunnelku-slowdns -n 20"; return 1; }
+  ok "SlowDNS aktif."
+  slowdns_info
+}
+
+slowdns_info() {
+  [ -s "$SDNS_DIR/server.pub" ] || { warn "SlowDNS belum dipasang."; return 1; }
+  echo " NS Domain : $(cat "$SDNS_DIR/ns")"
+  echo " Public Key: $(cat "$SDNS_DIR/server.pub")"
+  echo " Status    : $(systemctl is-active tunnelku-slowdns)"
+}
+
+slowdns_remove() {
+  systemctl disable --now tunnelku-slowdns >/dev/null 2>&1
+  slowdns_fw del
+  rm -f "$SDNS_UNIT" "$SDNS_BIN"
+  systemctl daemon-reload
+}
+
+slowdns_menu() {
+  local opt y
+  header_sub "SLOWDNS"
+  line "[1] Pasang / Ganti NS Domain"
+  line "[2] Lihat NS & Public Key"
+  line "[3] Hapus SlowDNS"
+  line "[x] Back"
+  sep
+  read -rp " Select Menu : " opt
+  case "$opt" in
+    1) slowdns_install ;;
+    2) slowdns_info ;;
+    3) read -rp " Hapus SlowDNS? [y/N]: " y; [[ $y =~ ^[yY]$ ]] && slowdns_remove && rm -rf "$SDNS_DIR" && ok "SlowDNS dihapus." ;;
+    *) return ;;
+  esac
+}
+
 ssh_menu() {
   local opt u p days n
   while true; do
@@ -945,6 +1069,7 @@ ssh_menu() {
     line "[5] List Account SSH"
     line "[6] Trial Account SSH"
     line "[7] Change Banner SSH"
+    line "[8] SlowDNS"
     line "[x] Back"
     sep
     read -rp " Select Menu : " opt
@@ -972,6 +1097,7 @@ ssh_menu() {
       5) jq -r '.[] | [.user, (.exp|todate)] | @tsv' "$SSH_DB"; pause ;;
       6) ssh_trial; pause ;;
       7) ssh_banner; pause ;;
+      8) slowdns_menu; pause ;;
       x|X|0) return ;;
     esac
   done
@@ -1431,6 +1557,7 @@ do_uninstall() {
   for c in iptables ip6tables; do
     "$c" -D OUTPUT -o lo -m owner --gid-owner "$SSH_GROUP" -m conntrack --ctstate NEW -p tcp ! --dport 53 -j REJECT 2>/dev/null
   done
+  slowdns_remove
   rm -f "$SSHD_DROP" "$SSH_UNIT" "$FW_UNIT" "$UDP_UNIT"
   systemctl daemon-reload; systemctl reload ssh 2>/dev/null
   groupdel "$SSH_GROUP" 2>/dev/null
