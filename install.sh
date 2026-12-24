@@ -902,12 +902,14 @@ show_ssh() { # user
   local d p e L="————————————————————————————————————"
   d=$(cat "$DOMAIN_FILE" 2>/dev/null)
   IFS=$'\t' read -r p e < <(jq -r --arg u "$1" '.[] | select(.user==$u) | [.pass, (.exp|tostring)] | @tsv' "$SSH_DB")
-  echo "$L"; echo "            SSH WEBSOCKET"; echo "$L"
+  echo "$L"; echo "       SSH WEBSOCKET / SLOWDNS"; echo "$L"
   printf '%-15s: %s\n' "Host" "$d" "Username" "$1" "Password" "$p" "Port WS" "80" "Port WS TLS" "443" "SNI" "$d" "Path" "/ssh-ws" "Expired On" "$(fmt_date "$e")"
+  if [ -s "$SDNS_DIR/server.pub" ]; then
+    printf '%-15s: %s\n' "NS Domain" "$(cat "$SDNS_DIR/ns")" "Public Key" "$(cat "$SDNS_DIR/server.pub")"
+  fi
   echo "$L"; echo "Payload:"
   echo "GET /ssh-ws HTTP/1.1[crlf]Host: $d[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
   echo "$L"
-  if [ -s "$SDNS_DIR/server.pub" ]; then slowdns_info; echo "$L"; fi
 }
 
 ssh_trial() {
