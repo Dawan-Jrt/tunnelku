@@ -652,6 +652,101 @@ async def main():
 
 asyncio.run(main())
 __TUNNELKU_WSSSH__
+  cat > /usr/local/lib/tunnelku/udpgw.py <<'__TUNNELKU_UDPGW__'
+#!/usr/bin/env python3
+# UDPGW (protokol badvpn) untuk akun SSH, hanya di 127.0.0.1:7300
+import asyncio, ipaddress, socket, struct
+
+KEEPALIVE, REBIND, DNS, IPV6 = 0x01, 0x02, 0x04, 0x08
+MAX_CONN, IDLE = 256, 120
+
+def boleh(ip):
+    # alamat lokal/privat VPS tidak boleh dijangkau akun SSH
+    a = ipaddress.ip_address(ip)
+    a = getattr(a, 'ipv4_mapped', None) or a
+    return a.is_global and not a.is_multicast
+
+def dns_server():
+    try:
+        for line in open('/etc/resolv.conf'):
+            f = line.split()
+            if len(f) > 1 and f[0] == 'nameserver':
+                return f[1]
+    except OSError:
+        pass
+    return '1.1.1.1'
+
+class Sesi(asyncio.DatagramProtocol):
+    def __init__(self, writer, head):
+        self.writer, self.head, self.tr, self.last = writer, head, None, 0
+
+    def connection_made(self, tr):
+        self.tr = tr
+
+    def datagram_received(self, data, addr):
+        self.last = asyncio.get_running_loop().time()
+        pkt = self.head + data
+        if len(pkt) <= 65535 and self.writer.transport.get_write_buffer_size() < 1 << 20:
+            self.writer.write(struct.pack('<H', len(pkt)) + pkt)
+
+async def layani(reader, writer):
+    loop, sesi = asyncio.get_running_loop(), {}
+    try:
+        while True:
+            n = struct.unpack('<H', await reader.readexactly(2))[0]
+            pkt = await reader.readexactly(n)
+            if n < 3 or pkt[0] & KEEPALIVE:
+                continue
+            flags, cid = pkt[0], pkt[1:3]
+            v6 = bool(flags & IPV6)
+            alen = 16 if v6 else 4
+            end = 3 + alen + 2
+            if n < end:
+                continue
+            fam = socket.AF_INET6 if v6 else socket.AF_INET
+            ip = socket.inet_ntop(fam, pkt[3:3 + alen])
+            port = struct.unpack('!H', pkt[3 + alen:end])[0]
+            if flags & DNS:
+                tujuan = (dns_server(), 53)
+            elif port and boleh(ip):
+                tujuan = (ip, port)
+            else:
+                continue
+            key = (cid, flags & (IPV6 | DNS), pkt[3:end])
+            s = sesi.get(key)
+            if s is None or flags & REBIND:
+                if s:
+                    s.tr.close()
+                    del sesi[key]
+                if len(sesi) >= MAX_CONN:
+                    lama = min(sesi, key=lambda k: sesi[k].last)
+                    sesi.pop(lama).tr.close()
+                head = bytes([flags & IPV6]) + cid + pkt[3:end]
+                try:
+                    _, s = await loop.create_datagram_endpoint(
+                        lambda: Sesi(writer, head), remote_addr=tujuan)
+                except OSError:
+                    continue
+                sesi[key] = s
+            s.last = loop.time()
+            s.tr.sendto(pkt[end:])
+            for k in [k for k, v in sesi.items() if s.last - v.last > IDLE]:
+                sesi.pop(k).tr.close()
+    except (asyncio.IncompleteReadError, ConnectionError):
+        pass
+    finally:
+        for v in sesi.values():
+            v.tr.close()
+        writer.close()
+
+async def main():
+    server = await asyncio.start_server(layani, '127.0.0.1', 7300)
+    async with server:
+        await server.serve_forever()
+
+if __name__ == '__main__':
+    asyncio.run(main())
+__TUNNELKU_UDPGW__
   cat > /usr/local/lib/tunnelku/ssh.sh <<'__TUNNELKU_SSH__'
 #!/bin/bash
 # tunnelku - akun SSH WebSocket
@@ -660,6 +755,7 @@ SSH_GROUP="tunnelku-ssh"
 SSHD_DROP="/etc/ssh/sshd_config.d/00-tunnelku.conf"
 SSH_UNIT="/etc/systemd/system/tunnelku-wsssh.service"
 FW_UNIT="/etc/systemd/system/tunnelku-sshfw.service"
+UDP_UNIT="/etc/systemd/system/tunnelku-udpgw.service"
 
 ssh_db_init() { [ -s "$SSH_DB" ] || echo '[]' > "$SSH_DB"; chmod 600 "$SSH_DB"; }
 
@@ -671,6 +767,10 @@ ssh_fw() {
     local rule=(OUTPUT -o lo -m owner --gid-owner "$SSH_GROUP" -m conntrack --ctstate NEW -p tcp ! --dport 53 -j REJECT)
     "$c" -C "${rule[@]}" 2>/dev/null || "$c" -I "${rule[@]}"
   done
+  # pengecualian UDPGW: harus berada di atas aturan REJECT
+  local udp=(OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 7300 -m owner --gid-owner "$SSH_GROUP" -j ACCEPT)
+  iptables -D "${udp[@]}" 2>/dev/null
+  iptables -I "${udp[@]}"
 }
 
 setup_sshws() {
@@ -728,9 +828,23 @@ ExecStart=/bin/bash -c '. /usr/local/lib/$NAME/common.sh; ssh_fw'
 [Install]
 WantedBy=multi-user.target
 UNIT
+  cat > "$UDP_UNIT" <<UNIT
+[Unit]
+Description=tunnelku UDPGW
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/$NAME/udpgw.py
+DynamicUser=yes
+Restart=always
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+UNIT
   systemctl daemon-reload
-  systemctl enable tunnelku-sshfw tunnelku-wsssh >/dev/null 2>&1
-  systemctl restart tunnelku-sshfw tunnelku-wsssh
+  systemctl enable tunnelku-sshfw tunnelku-wsssh tunnelku-udpgw >/dev/null 2>&1
+  systemctl restart tunnelku-sshfw tunnelku-wsssh tunnelku-udpgw
 }
 
 ssh_sys_add() { # user password
@@ -880,7 +994,7 @@ case "${1:-}" in
   -h|--help) echo "Pemakaian: $NAME [--expire|--rebuild]"; exit 0 ;;
 esac
 
-VERSION="v1.2.0"
+VERSION="v1.3.0"
 CYAN='\033[0;36m'; YELLOW='\033[0;33m'; GREEN='\033[0;32m'; RED='\033[0;31m'
 PURPLE='\033[0;35m'; WHITE='\033[1;37m'; NC='\033[0m'
 HR=$(printf '─%.0s' $(seq 1 55))
@@ -1311,12 +1425,13 @@ do_uninstall() {
   [ -n "$d" ] && [ -x "$ACME" ] && "$ACME" --remove -d "$d" --ecc >/dev/null 2>&1
   local u
   for u in $(jq -r '.[].user' "$SSH_DB" 2>/dev/null); do ssh_sys_del "$u"; done
-  systemctl disable --now tunnelku-wsssh tunnelku-sshfw >/dev/null 2>&1
+  systemctl disable --now tunnelku-wsssh tunnelku-sshfw tunnelku-udpgw >/dev/null 2>&1
+  iptables -D OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 7300 -m owner --gid-owner "$SSH_GROUP" -j ACCEPT 2>/dev/null
   local c
   for c in iptables ip6tables; do
     "$c" -D OUTPUT -o lo -m owner --gid-owner "$SSH_GROUP" -m conntrack --ctstate NEW -p tcp ! --dport 53 -j REJECT 2>/dev/null
   done
-  rm -f "$SSHD_DROP" "$SSH_UNIT" "$FW_UNIT"
+  rm -f "$SSHD_DROP" "$SSH_UNIT" "$FW_UNIT" "$UDP_UNIT"
   systemctl daemon-reload; systemctl reload ssh 2>/dev/null
   groupdel "$SSH_GROUP" 2>/dev/null
   rm -f "$NGX_CONF" "/etc/cron.d/$NAME" "$REBOOT_CRON"
